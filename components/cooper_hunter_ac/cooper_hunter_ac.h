@@ -143,7 +143,7 @@ class CooperHunterAC : public climate::Climate, public PollingComponent, public 
       uint32_t csum = 0;
       for (int i = 0; i < 20; i++) csum += buf_[i];
       if ((csum & 0xFF) != buf_[20]) {
-        ESP_LOGW("ch_ac", "Bad checksum: calc=%02X got=%02X", csum & 0xFF, buf_[20]);
+        ESP_LOGW("ch_ac", "Bad checksum: calc=%02X got=%02X", (unsigned int)(csum & 0xFF), buf_[20]);
         memmove(buf_, buf_ + 1, --buf_len_);
         continue;
       }
@@ -405,7 +405,7 @@ class CooperHunterAC : public climate::Climate, public PollingComponent, public 
   }
 
   void set_temp_(float temp_c) {
-    uint8_t t = (uint8_t) temp_c;
+    uint8_t t = (uint8_t)(temp_c + 0.5f);
     if (t < 16) t = 16;
     if (t > 30) t = 30;
     uint8_t enc = (t - 16) & 0x1F;

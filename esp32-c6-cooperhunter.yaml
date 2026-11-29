@@ -1,0 +1,175 @@
+# ESP32-C6 board (tested; no OLED). esp-idf only:
+# the Arduino core does not support the C6.
+# UART: TX GPIO3, RX GPIO4. Boot button: GPIO9.
+# Optional: add a manual_ip block under wifi: for a static address.
+esphome:
+  name: cooper-hunter
+  friendly_name: Cooper Hunter AC
+
+esp32:
+  board: esp32-c6-devkitc-1
+  framework:
+    type: esp-idf
+
+logger:
+  level: INFO
+
+api:
+  encryption:
+    key: !secret cooper_hunter_api_key
+  reboot_timeout: 0s
+
+ota:
+  - platform: esphome
+    encryption: {}  # encrypted OTA, reuses the API key
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  power_save_mode: none
+
+
+  ap:
+    ssid: "Cooper-Hunter Fallback"
+    password: "12345678"
+
+captive_portal:
+
+web_server:
+  port: 80
+  version: 3
+  ota: false  # no plaintext firmware upload via the web page
+  auth:
+    type: digest
+    username: !secret web_user
+    password: !secret web_pass
+
+external_components:
+  - source:
+      type: local
+      path: components
+
+uart:
+  id: ac_uart
+  tx_pin: GPIO3
+  rx_pin: GPIO4
+  baud_rate: 9600
+  data_bits: 8
+  parity: NONE
+  stop_bits: 1
+
+sensor:
+  - platform: wifi_signal
+    name: "Cooper Hunter WiFi Signal"
+    id: wifi_signal_db
+    update_interval: 60s
+
+  - platform: template
+    name: "Cooper Hunter Room Temperature"
+    id: ch_room_temperature
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    lambda: return id(ch_climate).current_temperature;
+
+
+text_sensor:
+  - platform: wifi_info
+    ip_address:
+      name: "Cooper Hunter AC IP"
+      id: device_ip
+
+  - platform: template
+    name: "Cooper Hunter Timer Remaining"
+    id: ch_timer_remaining
+    update_interval: 60s
+    lambda: |-
+      uint16_t t = id(ch_climate).timer_minutes();
+      if (t == 0) return std::string("Off");
+      char buf[16];
+      snprintf(buf, sizeof(buf), "%u min", (unsigned) t);
+      return std::string(buf);
+
+climate:
+  - platform: cooper_hunter_ac
+    uart_id: ac_uart
+    name: "Cooper Hunter AC"
+    id: ch_climate
+
+number:
+  - platform: template
+    name: "Cooper Hunter Timer"
+    id: ch_timer
+    min_value: 0
+    max_value: 1440
+    step: 1
+    unit_of_measurement: "min"
+    mode: box
+    optimistic: false
+    lambda: return (float) id(ch_climate).timer_minutes();
+    set_action:
+      - lambda: id(ch_climate).set_timer((uint16_t)x);
+
+binary_sensor:
+  - platform: gpio
+    pin:
+      number: GPIO9
+      inverted: true
+      ignore_strapping_warning: true
+      mode: INPUT_PULLUP
+    name: "Cooper Hunter Boot Button"
+    on_press:
+      then:
+        - lambda: |-
+            auto call = id(ch_climate).make_call();
+            if (id(ch_climate).mode == esphome::climate::CLIMATE_MODE_OFF) {
+              call.set_mode(id(ch_climate).last_active_mode());
+            } else {
+              call.set_mode(esphome::climate::CLIMATE_MODE_OFF);
+            }
+            call.perform();
+
+switch:
+  - platform: template
+    name: "Cooper Hunter Display"
+    id: ch_display
+    optimistic: false
+    lambda: |-
+      return id(ch_climate).display_on();
+    turn_on_action:
+      - lambda: id(ch_climate).set_display(true);
+    turn_off_action:
+      - lambda: id(ch_climate).set_display(false);
+
+  - platform: template
+    name: "Cooper Hunter Health"
+    id: ch_health
+    optimistic: false
+    lambda: |-
+      return id(ch_climate).health_on();
+    turn_on_action:
+      - lambda: id(ch_climate).set_health(true);
+    turn_off_action:
+      - lambda: id(ch_climate).set_health(false);
+
+  - platform: template
+    name: "Cooper Hunter On Timer"
+    id: ch_timer_on_mode
+    optimistic: false
+    lambda: return id(ch_climate).timer_on_mode();
+    turn_on_action:
+      - lambda: id(ch_climate).set_timer_on_mode(true);
+    turn_off_action:
+      - lambda: id(ch_climate).set_timer_on_mode(false);
+
+  - platform: template
+    name: "Cooper Hunter Debug Raw"
+    id: ch_debug_raw
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    turn_on_action:
+      - lambda: id(ch_climate).set_debug_raw(true);
+    turn_off_action:
+      - lambda: id(ch_climate).set_debug_raw(false);
