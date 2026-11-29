@@ -96,6 +96,10 @@ OLED pins used by the ESP32-C3 sample config:
 │       ├── __init__.py
 │       ├── climate.py
 │       └── cooper_hunter_ac.h
+└── zigbee/                         # ESP32-C6 over Zigbee (ZHA), no Wi-Fi
+    ├── esp32-c6-cooperhunter-zigbee.yaml
+    ├── partitions_zb.csv
+    └── cooperhunter_zha_quirk.py   # ZHA quirk for the extras
 ```
 
 ## Setup
@@ -145,6 +149,47 @@ The device exposes (entity IDs depend on the device name and area HA assigns):
 If you replace a board and want to keep the old entity IDs, flash the new board with the
 same `name:` and API key. If HA already adopted it under another name, rename the entity
 IDs in HA.
+
+## Zigbee option (ESP32-C6, Home Assistant ZHA)
+
+For an indoor unit where Wi-Fi is too weak (for example a board inside the unit's casing),
+`zigbee/` runs the same component on an ESP32-C6 as a Zigbee router, using
+[luar123/zigbee_esphome](https://github.com/luar123/zigbee_esphome) (pinned commit, ESPHome
+2026.6+). Same wiring as the C6 Wi-Fi config (TX GPIO3, RX GPIO4). Fits a 4 MB C6 with the
+included `partitions_zb.csv`.
+
+What Home Assistant gets:
+
+| Feature | How |
+|---|---|
+| Power, Off/Auto/Cool/Heat, setpoint, fan speed, room temperature | Standard Thermostat + Fan Control clusters: a normal ZHA climate entity, no quirk needed |
+| Display, Health, Sleep, Timer, Timer on-mode, Swing | Custom cluster `0xFC00`: needs the quirk |
+| Dry and Fan only | ZHA's climate entity only offers off/heat_cool/cool/heat, so the quirk adds an "AC mode" select |
+
+Setup:
+
+1. `esphome run zigbee/esp32-c6-cooperhunter-zigbee.yaml --device <port>` (erase the flash
+   first if the board ran other firmware).
+2. Copy `zigbee/cooperhunter_zha_quirk.py` to `/config/custom_zha_quirks/` and add this to
+   `configuration.yaml` (directly under `zha:`, not under `zigpy_config:`), then restart HA:
+
+   ```yaml
+   zha:
+     custom_quirks_path: /config/custom_zha_quirks
+   ```
+3. ZHA > Add device, then hold the board's BOOT button for 6-8 s (LED red, then green when joined).
+
+Things learned the hard way:
+
+- The quirk sets `is_manufacturer_specific=False` on the `0xFC00` attributes: zigpy otherwise
+  adds a manufacturer code that zigbee_esphome does not use, and every read/write fails.
+- The AC has one setpoint, the Thermostat cluster two, and the stack rejects a cooling setpoint
+  below the heating setpoint (`INVALID_VALUE`). The config parks the unused one (heat mode: cool
+  = 30 C, other modes: heat = 16 C), so any 16-30 C setpoint is accepted.
+- Reflashing keeps the pairing unless the `zigbee:` block changes; then it starts in
+  factory-reset mode and needs BOOT held again with pairing open. There is no OTA over Zigbee.
+- `esphome logs` over USB resets the C6 (it may end up in download mode). The config logs to
+  UART0 (GPIO16/17).
 
 ## Notes
 

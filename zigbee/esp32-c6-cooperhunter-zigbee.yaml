@@ -1,0 +1,506 @@
+esphome:
+  name: c6-cooperhunter-zb
+  friendly_name: Cooper Hunter AC (Zigbee)
+
+external_components:
+  - source:
+      type: git
+      url: https://github.com/luar123/zigbee_esphome
+      # 2026-11-29: master 491f78c (SDK 2.0.5, #111 %s-crash fix, #117 ESPHome 2026.10 join-loop fix).
+      # Was 99a10da; its pre-join crash (MTVAL 0x87) matches #111.
+      ref: 491f78c175009ba310180c86ff9de1771ed73d93
+    components: [zigbee]
+  - source:
+      type: local
+      path: ../components
+
+esp32:
+  # Any ESP32-C6 board; 4 MB flash is enough with partitions_zb.csv
+  board: esp32-c6-devkitc-1
+  variant: esp32c6
+  flash_size: 4MB
+  partitions: partitions_zb.csv
+  framework:
+    type: esp-idf
+    sdkconfig_options:
+      CONFIG_ESP_TASK_WDT_TIMEOUT_S: "10"
+
+logger:
+  level: INFO
+  hardware_uart: UART0
+
+uart:
+  id: ac_uart
+  tx_pin: GPIO3
+  rx_pin: GPIO4
+  baud_rate: 9600
+  data_bits: 8
+  parity: NONE
+  stop_bits: 1
+
+climate:
+  - platform: cooper_hunter_ac
+    uart_id: ac_uart
+    name: "Cooper Hunter AC"
+    id: ch_climate
+
+# Timestamp of the last incoming Zigbee attribute write (any on_value handler
+# below). The periodic sync loop backs off for 500 ms after a write so it does
+# not push the AC's old state over a value that was just written.
+globals:
+  - id: zb_last_write_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Zigbee endpoint 1 - MINI_SPLIT_AC (0x0307)
+#
+# Cluster layout:
+#   THERMOSTAT   0x0201 - mode, setpoints, indoor temp
+#   FAN_CONTROL  0x0202 - fan speed
+#   0xFC00 custom        - swing, display, health, sleep, timer
+#
+# State sync (AC → Zigbee): interval every 6 s
+# Command path (Zigbee → AC): on_value lambdas per writable attribute
+#
+# Type names that v2 accepts (from zigbee_const.py ATTR_TYPE):
+#   BOOL  UINT8  UINT16  INT16  ENUM8
+# Custom cluster (≥0xFC00) MUST have access: READ_ONLY / WRITE_ONLY / READ_WRITE
+# ─────────────────────────────────────────────────────────────────────────────
+zigbee:
+  id: zb
+  name: c6-cooperhunter-zb
+  manufacturer: CooperHunter
+  power_supply: 1      # 1 = single-phase mains
+  router: true
+  on_join:
+    then:
+      - logger.log: "Joined Zigbee network"
+      - light.turn_on:
+          id: rgb_led
+          red: 0%
+          green: 100%
+          blue: 0%
+      - delay: 3s
+      - light.turn_off: rgb_led
+  endpoints:
+    - num: 1
+      device_type: MINI_SPLIT_AC   # 0x0307 - ZHA profile for split AC units
+
+      clusters:
+
+        # ── Thermostat 0x0201 ────────────────────────────────────────────────
+        - id: THERMOSTAT
+          attributes:
+
+            # LocalTemperature (0x0000): indoor sensor, °C × 100, read-only
+            - attribute_id: 0x0000
+              id: zb_local_temp
+              type: INT16
+              value: 2000
+              report: true
+
+            # OccupiedCoolingSetpoint (0x0011): setpoint in cool/auto/dry mode
+            - attribute_id: 0x0011
+              id: zb_cool_sp
+              type: INT16
+              value: 2400
+              report: true
+              on_value:
+                then:
+                  - lambda: |-
+                      id(zb_last_write_ms) = millis();
+                      // cool setpoint is parked at 30 C in heat mode: ignore it there
+                      if (id(ch_climate).mode == esphome::climate::CLIMATE_MODE_HEAT) return;
+                      auto call = id(ch_climate).make_call();
+                      call.set_target_temperature((float)(int16_t)x / 100.0f);
+                      call.perform();
+
+            # OccupiedHeatingSetpoint (0x0012): setpoint in heat mode
+            - attribute_id: 0x0012
+              id: zb_heat_sp
+              type: INT16
+              value: 1600
+              report: true
+              on_value:
+                then:
+                  - lambda: |-
+                      id(zb_last_write_ms) = millis();
+                      // heat setpoint is parked at 16 C outside heat mode: ignore it there
+                      if (id(ch_climate).mode != esphome::climate::CLIMATE_MODE_HEAT) return;
+                      auto call = id(ch_climate).make_call();
+                      call.set_target_temperature((float)(int16_t)x / 100.0f);
+                      call.perform();
+
+            # Setpoint range limits - static, 16-30 °C (× 100)
+            - attribute_id: 0x0015   # MinHeatSetpointLimit
+              id: zb_heat_limit_min
+              type: INT16
+              value: 1600
+            - attribute_id: 0x0016   # MaxHeatSetpointLimit
+              id: zb_heat_limit_max
+              type: INT16
+              value: 3000
+            - attribute_id: 0x0017   # MinCoolSetpointLimit
+              id: zb_cool_limit_min
+              type: INT16
+              value: 1600
+            - attribute_id: 0x0018   # MaxCoolSetpointLimit
+              id: zb_cool_limit_max
+              type: INT16
+              value: 3000
+
+            # ControlSequenceOfOperation (0x001B): 4 = CoolingAndHeating4Pipes
+            - attribute_id: 0x001B
+              id: zb_ctrl_seq
+              type: ENUM8
+              value: 4
+
+            # SystemMode (0x001C): 0=Off 1=Auto 3=Cool 4=Heat 7=FanOnly 8=Dry
+            - attribute_id: 0x001C
+              id: zb_sys_mode
+              type: ENUM8
+              value: 0
+              report: true
+              on_value:
+                then:
+                  - lambda: |-
+                      id(zb_last_write_ms) = millis();
+                      using namespace esphome::climate;
+                      auto call = id(ch_climate).make_call();
+                      switch ((uint8_t)x) {
+                        case 0: call.set_mode(CLIMATE_MODE_OFF);      break;
+                        case 1: call.set_mode(CLIMATE_MODE_AUTO);     break;
+                        case 3: call.set_mode(CLIMATE_MODE_COOL);     break;
+                        case 4: call.set_mode(CLIMATE_MODE_HEAT);     break;
+                        case 7: call.set_mode(CLIMATE_MODE_FAN_ONLY); break;
+                        case 8: call.set_mode(CLIMATE_MODE_DRY);      break;
+                        default: return;
+                      }
+                      call.perform();
+
+        # ── Fan Control 0x0202 ───────────────────────────────────────────────
+        - id: FAN_CONTROL
+          attributes:
+
+            # FanMode (0x0000): 1=Low 2=Med 3=High 5=Auto
+            - attribute_id: 0x0000
+              id: zb_fan_mode
+              type: ENUM8
+              value: 5
+              report: true
+              on_value:
+                then:
+                  - lambda: |-
+                      id(zb_last_write_ms) = millis();
+                      using namespace esphome::climate;
+                      ClimateFanMode fm;
+                      switch ((uint8_t)x) {
+                        case 1:  fm = CLIMATE_FAN_LOW;    break;
+                        case 2:  fm = CLIMATE_FAN_MEDIUM; break;
+                        case 3:  fm = CLIMATE_FAN_HIGH;   break;
+                        case 5:  fm = CLIMATE_FAN_AUTO;   break;
+                        default: return;
+                      }
+                      auto call = id(ch_climate).make_call();
+                      call.set_fan_mode(fm);
+                      call.perform();
+
+            # FanModeSequence (0x0001): 2 = Low/Med/High/Auto - static
+            - attribute_id: 0x0001
+              id: zb_fan_mode_seq
+              type: ENUM8
+              value: 2
+
+        # ── Custom cluster 0xFC00 - Cooper Hunter extras ─────────────────────
+        # ALL attributes require access: (READ_ONLY | WRITE_ONLY | READ_WRITE)
+        - id: 0xFC00
+          attributes:
+
+            # SwingMode: 0=Off 1=Vertical 2=Horizontal 3=Both
+            - attribute_id: 0x0000
+              id: zb_swing
+              type: ENUM8
+              access: READ_WRITE
+              value: 0
+              report: true
+              on_value:
+                then:
+                  - lambda: |-
+                      id(zb_last_write_ms) = millis();
+                      using namespace esphome::climate;
+                      ClimateSwingMode sm;
+                      switch ((uint8_t)x) {
+                        case 1:  sm = CLIMATE_SWING_VERTICAL;   break;
+                        case 2:  sm = CLIMATE_SWING_HORIZONTAL; break;
+                        case 3:  sm = CLIMATE_SWING_BOTH;       break;
+                        default: sm = CLIMATE_SWING_OFF;
+                      }
+                      auto call = id(ch_climate).make_call();
+                      call.set_swing_mode(sm);
+                      call.perform();
+
+            # DisplayEnabled
+            - attribute_id: 0x0001
+              id: zb_display
+              type: BOOL
+              access: READ_WRITE
+              value: true
+              report: true
+              on_value:
+                then:
+                  - lambda: |-
+                      id(zb_last_write_ms) = millis();
+                      id(ch_climate).set_display((bool)x);
+
+            # HealthEnabled (ionizer)
+            - attribute_id: 0x0002
+              id: zb_health
+              type: BOOL
+              access: READ_WRITE
+              value: true
+              report: true
+              on_value:
+                then:
+                  - lambda: |-
+                      id(zb_last_write_ms) = millis();
+                      id(ch_climate).set_health((bool)x);
+
+            # SleepEnabled (sleep preset)
+            - attribute_id: 0x0003
+              id: zb_sleep
+              type: BOOL
+              access: READ_WRITE
+              value: false
+              report: true
+              on_value:
+                then:
+                  - lambda: |-
+                      id(zb_last_write_ms) = millis();
+                      using namespace esphome::climate;
+                      auto call = id(ch_climate).make_call();
+                      call.set_preset((bool)x ? CLIMATE_PRESET_SLEEP : CLIMATE_PRESET_NONE);
+                      call.perform();
+
+            # TimerMinutes (0 = disabled, 1-1440)
+            - attribute_id: 0x0004
+              id: zb_timer_min
+              type: UINT16
+              access: READ_WRITE
+              value: 0
+              on_value:
+                then:
+                  - lambda: |-
+                      id(zb_last_write_ms) = millis();
+                      id(ch_climate).set_timer((uint16_t)x);
+
+            # TimerOnMode: false=off-timer, true=on-timer
+            - attribute_id: 0x0005
+              id: zb_timer_mode
+              type: BOOL
+              access: READ_WRITE
+              value: false
+              on_value:
+                then:
+                  - lambda: |-
+                      id(zb_last_write_ms) = millis();
+                      id(ch_climate).set_timer_on_mode((bool)x);
+
+# ── Periodic sync: AC state → Zigbee (every 6 s, matching AC poll rate) ──────
+# INT16 attrs: get_c_type("INT16") returns uint16_t in v2 (regex INT→uint).
+# Cast via (uint16_t)(int16_t) so sign is preserved through the cast chain.
+# ENUM8 / UINT8 attrs: get_c_type returns uint8_t.
+#
+# Change-guard: only call set_attr() when the value differs from what was last
+# pushed, and only report() when something changed, to keep airtime low.
+interval:
+  - interval: 6s
+    then:
+      - lambda: |-
+          // Back off briefly after an incoming write (see zb_last_write_ms).
+          if (millis() - id(zb_last_write_ms) < 500) return;
+
+          using namespace esphome::climate;
+          bool changed = false;
+
+          static uint16_t last_local_temp = 0xFFFF;
+          uint16_t local_temp = isnan(id(ch_climate).current_temperature)
+              ? (uint16_t)0x8000
+              : (uint16_t)(int16_t)(id(ch_climate).current_temperature * 100.0f);
+          if (local_temp != last_local_temp) {
+            id(zb_local_temp).set_attr(local_temp);
+            last_local_temp = local_temp;
+            changed = true;
+          }
+
+          // The AC has ONE setpoint, the Thermostat cluster has two, and the
+          // Zigbee stack rejects (INVALID_VALUE) any cooling setpoint below the
+          // heating setpoint. Mirroring the target into both makes every
+          // "lower the temperature" write fail. So park the unused one
+          // at the limit: heat mode -> cool = 30 C, any other mode -> heat = 16 C.
+          uint16_t target_sp = isnan(id(ch_climate).target_temperature)
+              ? (uint16_t)2400
+              : (uint16_t)(int16_t)(id(ch_climate).target_temperature * 100.0f);
+          bool heating = id(ch_climate).mode == CLIMATE_MODE_HEAT;
+          uint16_t cool_sp = heating ? (uint16_t)3000 : target_sp;
+          uint16_t heat_sp = heating ? target_sp : (uint16_t)1600;
+
+          static uint16_t last_cool_sp = 0xFFFF;
+          static uint16_t last_heat_sp = 0xFFFF;
+          // Order matters: lower the heat setpoint before lowering cool, and
+          // raise cool before raising heat, so cool >= heat holds at every step.
+          if (heat_sp < last_heat_sp) {
+            id(zb_heat_sp).set_attr(heat_sp);
+            last_heat_sp = heat_sp;
+            changed = true;
+          }
+          if (cool_sp != last_cool_sp) {
+            id(zb_cool_sp).set_attr(cool_sp);
+            last_cool_sp = cool_sp;
+            changed = true;
+          }
+          if (heat_sp != last_heat_sp) {
+            id(zb_heat_sp).set_attr(heat_sp);
+            last_heat_sp = heat_sp;
+            changed = true;
+          }
+
+          static uint8_t last_sys_mode = 0xFF;
+          uint8_t sys_mode;
+          switch (id(ch_climate).mode) {
+            case CLIMATE_MODE_AUTO:     sys_mode = 1; break;
+            case CLIMATE_MODE_COOL:     sys_mode = 3; break;
+            case CLIMATE_MODE_HEAT:     sys_mode = 4; break;
+            case CLIMATE_MODE_FAN_ONLY: sys_mode = 7; break;
+            case CLIMATE_MODE_DRY:      sys_mode = 8; break;
+            default:                    sys_mode = 0; break;
+          }
+          if (sys_mode != last_sys_mode) {
+            id(zb_sys_mode).set_attr(sys_mode);
+            last_sys_mode = sys_mode;
+            changed = true;
+          }
+
+          static uint8_t last_fan_mode = 0xFF;
+          uint8_t fan_mode;
+          switch (id(ch_climate).fan_mode.value_or(CLIMATE_FAN_AUTO)) {
+            case CLIMATE_FAN_LOW:    fan_mode = 1; break;
+            case CLIMATE_FAN_MEDIUM: fan_mode = 2; break;
+            case CLIMATE_FAN_HIGH:   fan_mode = 3; break;
+            default:                 fan_mode = 5; break;
+          }
+          if (fan_mode != last_fan_mode) {
+            id(zb_fan_mode).set_attr(fan_mode);
+            last_fan_mode = fan_mode;
+            changed = true;
+          }
+
+          static uint8_t last_swing = 0xFF;
+          uint8_t swing;
+          switch (id(ch_climate).swing_mode) {
+            case CLIMATE_SWING_VERTICAL:   swing = 1; break;
+            case CLIMATE_SWING_HORIZONTAL: swing = 2; break;
+            case CLIMATE_SWING_BOTH:       swing = 3; break;
+            default:                       swing = 0; break;
+          }
+          if (swing != last_swing) {
+            id(zb_swing).set_attr(swing);
+            last_swing = swing;
+            changed = true;
+          }
+
+          static int last_display = -1;
+          bool display = id(ch_climate).display_on();
+          if ((int)display != last_display) {
+            id(zb_display).set_attr(display);
+            last_display = (int)display;
+            changed = true;
+          }
+
+          static int last_health = -1;
+          bool health = id(ch_climate).health_on();
+          if ((int)health != last_health) {
+            id(zb_health).set_attr(health);
+            last_health = (int)health;
+            changed = true;
+          }
+
+          static int last_sleep = -1;
+          bool sleep = id(ch_climate).preset.value_or(CLIMATE_PRESET_NONE) == CLIMATE_PRESET_SLEEP;
+          if ((int)sleep != last_sleep) {
+            id(zb_sleep).set_attr(sleep);
+            last_sleep = (int)sleep;
+            changed = true;
+          }
+
+          static uint16_t last_timer_min = 0xFFFF;
+          uint16_t timer_min = (uint16_t)id(ch_climate).timer_minutes();
+          if (timer_min != last_timer_min) {
+            id(zb_timer_min).set_attr(timer_min);
+            last_timer_min = timer_min;
+            changed = true;
+          }
+
+          static int last_timer_mode = -1;
+          bool timer_mode = id(ch_climate).timer_on_mode();
+          if ((int)timer_mode != last_timer_mode) {
+            id(zb_timer_mode).set_attr(timer_mode);
+            last_timer_mode = (int)timer_mode;
+            changed = true;
+          }
+
+          // Only report over the air if something changed this cycle.
+          if (changed) {
+            id(zb).report();
+          }
+
+# ── Boot button ───────────────────────────────────────────────────────────────
+# Short click (<1 s): toggle AC power
+# Long hold (5-20 s): leave network and re-pair
+binary_sensor:
+  - platform: gpio
+    pin:
+      number: GPIO9
+      inverted: true
+      mode: INPUT_PULLUP
+      ignore_strapping_warning: true
+    id: boot_btn
+    internal: true
+    filters:
+      - delayed_on: 50ms
+    on_click:
+      - min_length: 50ms
+        max_length: 1000ms
+        then:
+          - lambda: |-
+              using namespace esphome::climate;
+              auto call = id(ch_climate).make_call();
+              call.set_mode(id(ch_climate).mode == CLIMATE_MODE_OFF
+                  ? id(ch_climate).last_active_mode()
+                  : CLIMATE_MODE_OFF);
+              call.perform();
+      - min_length: 5s
+        max_length: 20s
+        then:
+          - logger.log: "Boot button held - resetting Zigbee"
+          - light.turn_on:
+              id: rgb_led
+              red: 100%
+              green: 0%
+              blue: 0%
+          - delay: 2s
+          - light.turn_off: rgb_led
+          - zigbee.reset: zb
+
+# ── Status LED (WS2812, GPIO8, internal) ─────────────────────────────────────
+light:
+  - platform: esp32_rmt_led_strip
+    pin: GPIO8
+    num_leds: 1
+    chipset: WS2812
+    rgb_order: GRB
+    id: rgb_led
+    name: "Status LED"
+    internal: true
+    restore_mode: RESTORE_DEFAULT_OFF
